@@ -42,7 +42,7 @@ pip install rich
 ### Instalar el ejecutable en tu sistema
 
 ```bash
-git clone https://github.com/TU_USUARIO/redecod.git
+git clone https://github.com/joscalejo/redecod.git
 cd redecod
 chmod +x redecod
 mkdir -p ~/.local/bin

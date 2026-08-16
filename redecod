@@ -1,0 +1,875 @@
+#!/usr/bin/python3
+# /// script
+# requires-python = ">=3.10"
+# dependencies = [
+#     "rich>=13.7.0",
+# ]
+# ///
+
+"""
+Script: redecod — Recursive Encoding Detector & Decoder
+Author: Security Engineer
+Usage: redecod "texto_codificado"
+       redecod -v "texto_codificado"
+       redecod -o output.txt "texto_codificado"
+       redecod --max-depth 10 "texto_codificado"
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import binascii
+import html
+import json
+import math
+import re
+import signal
+import sys
+import urllib.parse
+from dataclasses import dataclass, field
+from typing import Any, Callable
+
+from rich.console import Console
+from rich.panel import Panel
+from rich.rule import Rule
+from rich.table import Table
+from rich.text import Text
+from rich import box
+
+console = Console(highlight=False)
+
+# ─────────────────────────────────────────────────────────────────────────────
+# DATA STRUCTURES
+# ─────────────────────────────────────────────────────────────────────────────
+
+@dataclass
+class DecodingStep:
+    encoding: str
+    result: str
+    confidence: float  # 0.0 – 1.0
+
+@dataclass
+class DecodingChain:
+    steps: list[DecodingStep] = field(default_factory=list)
+    final_text: str = ""
+    total_confidence: float = 0.0
+    is_plaintext: bool = False
+
+    @property
+    def chain_label(self) -> str:
+        return " → ".join(s.encoding for s in self.steps)
+
+    @property
+    def depth(self) -> int:
+        return len(self.steps)
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# HEURISTICS & SCORING
+# ─────────────────────────────────────────────────────────────────────────────
+
+PRINTABLE_CHARS = set(
+    "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
+    "0123456789 \t\n\r!\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~"
+)
+
+COMMON_WORDS = {
+    "the", "and", "for", "are", "but", "not", "you", "all", "can", "her",
+    "was", "one", "our", "out", "day", "get", "has", "him", "his", "how",
+    "man", "new", "now", "old", "see", "two", "way", "who", "its", "let",
+    "put", "say", "she", "too", "use", "flag", "ctf", "key", "pass", "secret",
+    "admin", "root", "hack", "pwn", "user", "token", "auth", "data", "code",
+    "http", "ftp", "ssh", "sql", "xss", "rce", "lfi", "rfi", "xxe", "ssrf",
+    "hello", "world", "test", "true", "false", "null", "none", "this", "that",
+    "with", "from", "have", "will", "your", "they", "been", "than", "more",
+    "what", "when", "which", "there", "their", "about", "would", "could",
+    "should", "other", "these", "those", "some", "into", "like", "time",
+}
+
+def is_printable_text(text: str) -> bool:
+    if not text:
+        return False
+    ratio = sum(1 for c in text if c in PRINTABLE_CHARS) / len(text)
+    return ratio > 0.85
+
+def entropy(text: str) -> float:
+    if not text:
+        return 0.0
+    freq: dict[str, int] = {}
+    for c in text:
+        freq[c] = freq.get(c, 0) + 1
+    n = len(text)
+    return -sum((cnt / n) * math.log2(cnt / n) for cnt in freq.values())
+
+def looks_still_encoded(text: str) -> bool:
+    """Checks if text still contains common encoding signatures."""
+    if re.search(r"%[0-9a-fA-F]{2}", text): return True
+    if re.fullmatch(r"[0-9a-fA-F]+", text.strip()) and len(text.strip()) > 8: return True
+    if re.fullmatch(r"[01]+", text.strip().replace(" ", "")) and len(text.strip()) > 8: return True
+    return False
+
+def plaintext_score(text: str) -> float:
+    """Score 0.0-1.0 how likely text is human-readable plaintext."""
+    if not text or len(text) < 2:
+        return 0.0
+
+    score = 0.0
+
+    # Printable ratio (weight: 0.40)
+    printable_ratio = sum(1 for c in text if c in PRINTABLE_CHARS) / len(text)
+    score += printable_ratio * 0.40
+
+    # Entropy: plaintext ~3.5-5.0 bits/char (weight: 0.25)
+    ent = entropy(text)
+    if 2.5 <= ent <= 5.5:
+        score += 0.25
+    elif 1.5 <= ent <= 6.5:
+        score += 0.12
+
+    # Common words presence (weight: 0.20)
+    words = re.findall(r"[a-zA-Z]{2,}", text.lower())
+    if words:
+        hit_ratio = sum(1 for w in words if w in COMMON_WORDS) / len(words)
+        score += min(hit_ratio * 2, 1.0) * 0.20
+
+    # ASCII-only printable (weight: 0.10)
+    if all(0x20 <= ord(c) <= 0x7E or c in "\t\n\r" for c in text):
+        score += 0.10
+
+    # Space ratio typical for natural language (weight: 0.05)
+    space_ratio = text.count(" ") / max(len(text), 1)
+    if 0.05 <= space_ratio <= 0.25:
+        score += 0.05
+
+    # ── PENALTIES: "still looks encoded" ──────────────────────────────────────
+
+    # Penalty: URL percent-encoding remnants (e.g. %3D, %2F) still present
+    url_encoded_matches = len(re.findall(r"%[0-9a-fA-F]{2}", text))
+    if url_encoded_matches > 0:
+        score -= min(url_encoded_matches * 0.15, 0.40)
+
+    # Penalty: long unbroken base64-like alphanum runs without spaces
+    long_b64_runs = re.findall(r"[A-Za-z0-9+/=]{20,}", text)
+    if long_b64_runs:
+        score -= min(len(long_b64_runs) * 0.12, 0.35)
+
+    # Penalty: looks like pure hex (all chars 0-9a-f, even length, no spaces or very few)
+    stripped = text.strip().replace(" ", "")
+    if re.fullmatch(r"[0-9a-fA-F]+", stripped) and len(stripped) >= 8 and len(stripped) % 2 == 0:
+        score -= 0.30
+
+    # Penalty: looks like binary (all 0/1 chars)
+    stripped_nospace = text.strip().replace(" ", "")
+    if re.fullmatch(r"[01]+", stripped_nospace) and len(stripped_nospace) >= 8 and len(stripped_nospace) % 8 == 0:
+        score -= 0.30
+
+    # Penalty: looks like octal (all 0-7 chars, multiple of 3 chars)
+    if re.fullmatch(r"[0-7]+", stripped_nospace) and len(stripped_nospace) >= 6 and len(stripped_nospace) % 3 == 0:
+        score -= 0.20
+
+    # Penalty: still has base64 padding without spaces (intermediate layer)
+    if text.strip().endswith("=") and " " not in text.strip() and len(text.strip()) > 8:
+        score -= 0.10
+
+    return max(0.0, min(score, 1.0))
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# DECODERS
+# ─────────────────────────────────────────────────────────────────────────────
+
+def decode_base64(text: str) -> str:
+    text = text.strip()
+    padded = text + "=" * (-len(text) % 4)
+    decoded_bytes = base64.b64decode(padded, validate=True)
+    return decoded_bytes.decode("utf-8", errors="replace")
+
+def decode_base64_urlsafe(text: str) -> str:
+    text = text.strip()
+    # Must contain url-safe chars only
+    if not re.search(r"[-_]", text):
+        raise ValueError("No url-safe chars")
+    text_norm = text.replace("-", "+").replace("_", "/")
+    padded = text_norm + "=" * (-len(text_norm) % 4)
+    decoded_bytes = base64.b64decode(padded, validate=True)
+    return decoded_bytes.decode("utf-8", errors="replace")
+
+def decode_base32(text: str) -> str:
+    text = text.strip().upper()
+    padded = text + "=" * (-len(text) % 8)
+    decoded_bytes = base64.b32decode(padded)
+    return decoded_bytes.decode("utf-8", errors="replace")
+
+def decode_base32_hex(text: str) -> str:
+    text = text.strip().upper()
+    padded = text + "=" * (-len(text) % 8)
+    decoded_bytes = base64.b32hexdecode(padded)
+    return decoded_bytes.decode("utf-8", errors="replace")
+
+def decode_base85(text: str) -> str:
+    decoded_bytes = base64.b85decode(text.strip())
+    return decoded_bytes.decode("utf-8", errors="replace")
+
+def decode_base58(text: str) -> str:
+    alphabet = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
+    text = text.strip()
+    if not all(c in alphabet for c in text):
+        raise ValueError("Invalid base58 characters")
+    n = 0
+    for c in text:
+        n = n * 58 + alphabet.index(c)
+    result_bytes = []
+    while n > 0:
+        result_bytes.append(n & 0xFF)
+        n >>= 8
+    leading_zeros = len(text) - len(text.lstrip("1"))
+    result_bytes.extend([0] * leading_zeros)
+    return bytes(reversed(result_bytes)).decode("utf-8", errors="replace")
+
+def decode_base16(text: str) -> str:
+    text = text.strip()
+    decoded_bytes = base64.b16decode(text.upper())
+    return decoded_bytes.decode("utf-8", errors="replace")
+
+def decode_hex(text: str) -> str:
+    text = re.sub(r"\s+|\\x|0x|%", "", text.strip())
+    if len(text) % 2 != 0:
+        raise ValueError("Odd-length hex string")
+    if not re.fullmatch(r"[0-9a-fA-F]+", text):
+        raise ValueError("Non-hex characters")
+    decoded_bytes = bytes.fromhex(text)
+    return decoded_bytes.decode("utf-8", errors="replace")
+
+def decode_hex_spaced(text: str) -> str:
+    parts = re.split(r"[\s:,]+", text.strip())
+    if len(parts) < 2:
+        raise ValueError("Not space-separated hex")
+    if not all(re.fullmatch(r"[0-9a-fA-F]{1,2}", p) for p in parts if p):
+        raise ValueError("Not space-separated hex")
+    decoded_bytes = bytes(int(p, 16) for p in parts if p)
+    return decoded_bytes.decode("utf-8", errors="replace")
+
+def decode_octal(text: str) -> str:
+    parts = text.strip().split()
+    if len(parts) < 2:
+        raise ValueError("Need at least 2 space-separated octal values")
+    if not all(re.fullmatch(r"[0-7]{1,3}", p) for p in parts):
+        raise ValueError("Not valid octal bytes")
+    decoded_bytes = bytes(int(p, 8) for p in parts)
+    return decoded_bytes.decode("utf-8", errors="replace")
+
+def decode_octal_nospace(text: str) -> str:
+    text = text.strip()
+    if not re.fullmatch(r"[0-7]+", text) or len(text) % 3 != 0:
+        raise ValueError("Not valid no-space octal")
+    parts = [text[i:i+3] for i in range(0, len(text), 3)]
+    decoded_bytes = bytes(int(p, 8) for p in parts)
+    return decoded_bytes.decode("utf-8", errors="replace")
+
+def decode_binary(text: str) -> str:
+    text = re.sub(r"\s+", " ", text.strip())
+    chunks = text.split()
+    if all(re.fullmatch(r"[01]{8}", c) for c in chunks):
+        pass  # space-separated 8-bit
+    else:
+        text_cont = text.replace(" ", "")
+        if not re.fullmatch(r"[01]+", text_cont) or len(text_cont) % 8 != 0:
+            raise ValueError("Not valid binary")
+        chunks = [text_cont[i:i+8] for i in range(0, len(text_cont), 8)]
+    decoded_bytes = bytes(int(c, 2) for c in chunks)
+    return decoded_bytes.decode("utf-8", errors="replace")
+
+def decode_url(text: str) -> str:
+    text = text.strip()
+    if "%" not in text:
+        raise ValueError("No % encoding found")
+    decoded = urllib.parse.unquote(text)
+    if decoded == text:
+        raise ValueError("No URL encoding found")
+    return decoded
+
+def decode_url_plus(text: str) -> str:
+    text = text.strip()
+    if "+" not in text and "%" not in text:
+        raise ValueError("No URL+ encoding")
+    decoded = urllib.parse.unquote_plus(text)
+    if decoded == text:
+        raise ValueError("No URL+ encoding found")
+    return decoded
+
+def decode_html_entities(text: str) -> str:
+    text = text.strip()
+    if "&" not in text:
+        raise ValueError("No HTML entities")
+    decoded = html.unescape(text)
+    if decoded == text:
+        raise ValueError("No HTML entities found")
+    return decoded
+
+def decode_xml_entities(text: str) -> str:
+    text = text.strip()
+    if "&#" not in text:
+        raise ValueError("No XML entities")
+    result = re.sub(r"&#x([0-9a-fA-F]+);", lambda m: chr(int(m.group(1), 16)), text)
+    result = re.sub(r"&#(\d+);", lambda m: chr(int(m.group(1))), result)
+    result = html.unescape(result)
+    if result == text:
+        raise ValueError("No change")
+    return result
+
+def decode_rot13(text: str) -> str:
+    result = text.translate(str.maketrans(
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz",
+        "NOPQRSTUVWXYZABCDEFGHIJKLMnopqrstuvwxyzabcdefghijklm"
+    ))
+    if result == text:
+        raise ValueError("ROT13 produced same text")
+    return result
+
+def decode_rot47(text: str) -> str:
+    result = "".join(
+        chr(33 + (ord(c) - 33 + 47) % 94) if 33 <= ord(c) <= 126 else c
+        for c in text
+    )
+    if result == text:
+        raise ValueError("ROT47 produced same text")
+    return result
+
+def decode_morse(text: str) -> str:
+    MORSE = {
+        ".-": "A", "-...": "B", "-.-.": "C", "-..": "D", ".": "E",
+        "..-.": "F", "--.": "G", "....": "H", "..": "I", ".---": "J",
+        "-.-": "K", ".-..": "L", "--": "M", "-.": "N", "---": "O",
+        ".--.": "P", "--.-": "Q", ".-.": "R", "...": "S", "-": "T",
+        "..-": "U", "...-": "V", ".--": "W", "-..-": "X", "-.--": "Y",
+        "--..": "Z", "-----": "0", ".----": "1", "..---": "2", "...--": "3",
+        "....-": "4", ".....": "5", "-....": "6", "--...": "7", "---..": "8",
+        "----.": "9", ".-.-.-": ".", "--..--": ",", "..--..": "?",
+    }
+    text = text.strip()
+    if not re.fullmatch(r"[.\- /\n]+", text):
+        raise ValueError("Not Morse code")
+    words = text.strip().split("   ")
+    result_words = []
+    for word in words:
+        letters = word.strip().split(" ")
+        decoded_word = "".join(MORSE.get(l, "?") for l in letters if l)
+        result_words.append(decoded_word)
+    result = " ".join(result_words)
+    if result.count("?") / max(len(result), 1) > 0.3:
+        raise ValueError("Too many unknown Morse symbols")
+    return result
+
+def decode_ascii_decimal(text: str) -> str:
+    parts = text.strip().split()
+    if len(parts) < 2:
+        raise ValueError("Need at least 2 values")
+    if not all(re.fullmatch(r"\d{1,3}", p) for p in parts):
+        raise ValueError("Not decimal ASCII")
+    values = [int(p) for p in parts]
+    if not all(0 <= v <= 127 for v in values):
+        raise ValueError("Values out of ASCII range")
+    if all(v in (48, 49) for v in values):
+        raise ValueError("Looks like binary digits, not decimal ASCII")
+    result = "".join(chr(v) for v in values)
+    return result
+
+def decode_unicode_escape(text: str) -> str:
+    if "\\u" not in text and "\\U" not in text:
+        raise ValueError("No unicode escapes found")
+    result = text.encode("raw_unicode_escape").decode("unicode_escape")
+    if result == text:
+        raise ValueError("No change after unicode unescape")
+    return result
+
+def decode_hex_escape(text: str) -> str:
+    if "\\x" not in text:
+        raise ValueError("No \\x escapes found")
+    clean = re.sub(r"\\x([0-9a-fA-F]{2})", lambda m: chr(int(m.group(1), 16)), text)
+    if clean == text:
+        raise ValueError("No change")
+    return clean
+
+def decode_jwt_payload(text: str) -> str:
+    parts = text.strip().split(".")
+    if len(parts) != 3:
+        raise ValueError("Not a JWT")
+    payload = parts[1]
+    padded = payload + "=" * (-len(payload) % 4)
+    decoded = base64.urlsafe_b64decode(padded).decode("utf-8", errors="replace")
+    try:
+        parsed = json.loads(decoded)
+        return json.dumps(parsed, indent=2, ensure_ascii=False)
+    except json.JSONDecodeError:
+        return decoded
+
+def decode_punycode(text: str) -> str:
+    if not text.strip().startswith("xn--"):
+        raise ValueError("Not punycode")
+    return text.strip().encode("ascii").decode("idna")
+
+def decode_quoted_printable(text: str) -> str:
+    import quopri
+    text_s = text.strip()
+    if "=" not in text_s:
+        raise ValueError("No = signs for quoted-printable")
+    result = quopri.decodestring(text_s.encode()).decode("utf-8", errors="replace")
+    if result == text_s:
+        raise ValueError("No change after QP decode")
+    return result
+
+def decode_reverse(text: str) -> str:
+    reversed_text = text[::-1]
+    if reversed_text == text:
+        raise ValueError("Reversed text is the same")
+    # Only return if reversed looks more like plaintext
+    if plaintext_score(reversed_text) <= plaintext_score(text):
+        raise ValueError("Reversed is not more readable")
+    return reversed_text
+
+def decode_atbash(text: str) -> str:
+    if not any(c.isalpha() for c in text):
+        raise ValueError("No alphabetic chars for Atbash")
+    result = ""
+    for c in text:
+        if "A" <= c <= "Z":
+            result += chr(ord("Z") - (ord(c) - ord("A")))
+        elif "a" <= c <= "z":
+            result += chr(ord("z") - (ord(c) - ord("a")))
+        else:
+            result += c
+    if result == text:
+        raise ValueError("Atbash produced same text")
+    return result
+
+def decode_caesar(text: str) -> str:
+    if not any(c.isalpha() for c in text):
+        raise ValueError("No alphabetic chars for Caesar")
+    best_score = -1.0
+    best_result = ""
+    best_shift = 0
+    for shift in range(1, 26):
+        candidate = ""
+        for c in text:
+            if "A" <= c <= "Z":
+                candidate += chr((ord(c) - ord("A") + shift) % 26 + ord("A"))
+            elif "a" <= c <= "z":
+                candidate += chr((ord(c) - ord("a") + shift) % 26 + ord("a"))
+            else:
+                candidate += c
+        sc = plaintext_score(candidate)
+        if sc > best_score:
+            best_score = sc
+            best_result = candidate
+            best_shift = shift
+    if best_score < 0.35 or best_result == text:
+        raise ValueError("Caesar shift did not produce readable text")
+    return f"[shift={best_shift}] {best_result}"
+
+def decode_base45(text: str) -> str:
+    ALPHABET = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ $%*+-./:"
+    text = text.strip()
+    if not all(c in ALPHABET for c in text):
+        raise ValueError("Invalid base45 chars")
+    if len(text) < 2:
+        raise ValueError("Too short for base45")
+    n = 0
+    for c in reversed(text):
+        n = n * 45 + ALPHABET.index(c)
+    result_bytes = []
+    while n > 0:
+        result_bytes.append(n & 0xFF)
+        n >>= 8
+    if not result_bytes:
+        raise ValueError("Empty base45 decode")
+    return bytes(reversed(result_bytes)).decode("utf-8", errors="replace")
+
+def decode_base62(text: str) -> str:
+    ALPHABET = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+    text = text.strip()
+    if not all(c in ALPHABET for c in text):
+        raise ValueError("Invalid base62 chars")
+    if len(text) < 3:
+        raise ValueError("Too short for meaningful base62")
+    n = 0
+    for c in text:
+        n = n * 62 + ALPHABET.index(c)
+    result_bytes = []
+    while n > 0:
+        result_bytes.append(n & 0xFF)
+        n >>= 8
+    if not result_bytes:
+        raise ValueError("Empty base62 decode")
+    return bytes(reversed(result_bytes)).decode("utf-8", errors="replace")
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# DECODER REGISTRY
+# ─────────────────────────────────────────────────────────────────────────────
+
+@dataclass
+class Decoder:
+    name: str
+    fn: Callable[[str], str]
+    priority: int = 5
+
+DECODERS: list[Decoder] = [
+    Decoder("JWT",               decode_jwt_payload,      priority=1),
+    Decoder("Morse",             decode_morse,            priority=1),
+    Decoder("URL Encode",        decode_url,              priority=2),
+    Decoder("URL Encode (+)",    decode_url_plus,         priority=2),
+    Decoder("HTML Entities",     decode_html_entities,    priority=2),
+    Decoder("XML Entities",      decode_xml_entities,     priority=2),
+    Decoder("Quoted-Printable",  decode_quoted_printable, priority=2),
+    Decoder("Punycode",          decode_punycode,         priority=2),
+    Decoder("Unicode Escape",    decode_unicode_escape,   priority=2),
+    Decoder("Hex Escape",        decode_hex_escape,       priority=2),
+    Decoder("Hex",               decode_hex,              priority=3),
+    Decoder("Hex (spaced)",      decode_hex_spaced,       priority=3),
+    Decoder("Base16",            decode_base16,           priority=3),
+    Decoder("Octal",             decode_octal,            priority=3),
+    Decoder("Octal (no space)",  decode_octal_nospace,    priority=3),
+    Decoder("Binary",            decode_binary,           priority=3),
+    Decoder("ASCII Decimal",     decode_ascii_decimal,    priority=3),
+    Decoder("Base64",            decode_base64,           priority=4),
+    Decoder("Base64 (URL-safe)", decode_base64_urlsafe,   priority=4),
+    Decoder("Base32",            decode_base32,           priority=4),
+    Decoder("Base32 Hex",        decode_base32_hex,       priority=4),
+    Decoder("Base85",            decode_base85,           priority=4),
+    Decoder("Base58",            decode_base58,           priority=5),
+    Decoder("Base62",            decode_base62,           priority=5),
+    Decoder("Base45",            decode_base45,           priority=5),
+    Decoder("ROT13",             decode_rot13,            priority=6),
+    Decoder("ROT47",             decode_rot47,            priority=6),
+    Decoder("Atbash",            decode_atbash,           priority=6),
+    Decoder("Caesar (best)",     decode_caesar,           priority=7),
+    Decoder("Reverse",           decode_reverse,          priority=8),
+]
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# RECURSIVE DECODER ENGINE
+# ─────────────────────────────────────────────────────────────────────────────
+
+PLAINTEXT_THRESHOLD = 0.72
+MAX_RESULTS = 8
+
+def try_all_decoders(text: str) -> list[tuple[str, str, float]]:
+    results: list[tuple[str, str, float]] = []
+    for dec in DECODERS:
+        try:
+            decoded = dec.fn(text)
+            if decoded and decoded != text:
+                score = plaintext_score(decoded)
+                results.append((dec.name, decoded, score))
+        except Exception:
+            pass
+    prio_map = {d.name: d.priority for d in DECODERS}
+    results.sort(key=lambda x: (prio_map.get(x[0], 9), -x[2]))
+    return results
+
+# Decoders considered "cipher-only" — can only appear once in a chain unless
+# they are the final step that converts to plaintext.
+CIPHER_DECODERS = {"ROT13", "ROT47", "Atbash", "Caesar (best)", "Reverse"}
+
+# Structured/format decoders — decode into genuinely different representations
+STRUCTURED_DECODERS = {
+    "Base64", "Base64 (URL-safe)", "Base32", "Base32 Hex", "Base85",
+    "Base58", "Base62", "Base45", "Base16",
+    "Hex", "Hex (spaced)", "Octal", "Octal (no space)", "Binary", "ASCII Decimal",
+    "URL Encode", "URL Encode (+)", "HTML Entities", "XML Entities",
+    "Quoted-Printable", "Unicode Escape", "Hex Escape", "Punycode", "JWT", "Morse",
+}
+
+def _chain_cipher_count(steps: list[DecodingStep]) -> dict[str, int]:
+    counts: dict[str, int] = {}
+    for s in steps:
+        if s.encoding in CIPHER_DECODERS:
+            counts[s.encoding] = counts.get(s.encoding, 0) + 1
+    return counts
+
+def recursive_decode(
+    text: str,
+    max_depth: int,
+    verbose: bool = False,
+) -> list[DecodingChain]:
+    queue: list[tuple[str, list[DecodingStep]]] = [(text, [])]
+    completed: list[DecodingChain] = []
+    partial: list[DecodingChain] = []
+    visited: set[str] = set()
+    MAX_QUEUE = 2000  # Safety cap to prevent explosion
+
+    while queue and len(queue) < MAX_QUEUE:
+        current, steps = queue.pop(0)
+
+        if len(steps) >= max_depth:
+            continue
+
+        if current in visited:
+            continue
+        visited.add(current)
+
+        candidates = try_all_decoders(current)
+
+        if not candidates:
+            if steps:
+                chain = DecodingChain(
+                    steps=steps,
+                    final_text=current,
+                    total_confidence=sum(s.confidence for s in steps) / len(steps),
+                    is_plaintext=plaintext_score(current) > PLAINTEXT_THRESHOLD,
+                )
+                partial.append(chain)
+            continue
+
+        cipher_counts = _chain_cipher_count(steps)
+        has_structured = any(enc_name in STRUCTURED_DECODERS for enc_name, _, _ in candidates)
+
+        for enc_name, decoded, score in candidates:
+            new_step = DecodingStep(encoding=enc_name, result=decoded, confidence=score)
+            new_steps = steps + [new_step]
+
+            # Cipher guard: don't repeat the same cipher decoder more than once in a chain
+            # (unless it reaches plaintext threshold as the final step)
+            if enc_name in CIPHER_DECODERS and score < PLAINTEXT_THRESHOLD:
+                if cipher_counts.get(enc_name, 0) >= 1:
+                    continue  # Skip repeated cipher
+
+            if score >= PLAINTEXT_THRESHOLD:
+                chain = DecodingChain(
+                    steps=new_steps,
+                    final_text=decoded,
+                    total_confidence=sum(s.confidence for s in new_steps) / len(new_steps),
+                    is_plaintext=True,
+                )
+                completed.append(chain)
+                if verbose:
+                    console.print(f"  [dim green]✓ Found: {chain.chain_label}[/dim green]")
+            else:
+                queue.append((decoded, new_steps))
+                chain = DecodingChain(
+                    steps=new_steps,
+                    final_text=decoded,
+                    total_confidence=score,
+                    is_plaintext=False,
+                )
+                partial.append(chain)
+
+    if completed:
+        def chain_sort_key(c: DecodingChain) -> tuple:
+            structured_steps = sum(1 for s in c.steps if s.encoding in STRUCTURED_DECODERS)
+            cipher_steps = sum(1 for s in c.steps if s.encoding in CIPHER_DECODERS)
+            # Primary: more structured steps = better
+            # Secondary: higher confidence = better
+            # Tertiary: fewer cipher steps = better (less noise)
+            return (-structured_steps, -c.total_confidence, cipher_steps)
+
+        seen_texts: set[str] = set()
+        unique: list[DecodingChain] = []
+        for c in sorted(completed, key=chain_sort_key):
+            if c.final_text not in seen_texts:
+                seen_texts.add(c.final_text)
+                unique.append(c)
+        return unique[:MAX_RESULTS]
+
+    partial.sort(key=lambda x: -x.total_confidence)
+    seen_texts = set()
+    unique_partial: list[DecodingChain] = []
+    for c in partial:
+        if c.final_text not in seen_texts:
+            seen_texts.add(c.final_text)
+            unique_partial.append(c)
+    return unique_partial[:MAX_RESULTS]
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# OUTPUT RENDERING
+# ─────────────────────────────────────────────────────────────────────────────
+
+def render_results(chains: list[DecodingChain], input_text: str, quiet: bool = False) -> None:
+    if not chains:
+        if not quiet:
+            console.print(Panel(
+                "[yellow]No decodificaciones encontradas para la entrada dada.[/yellow]",
+                title="[bold red]redecod — Sin resultados[/bold red]",
+                border_style="red",
+            ))
+        else:
+            print("No results found.")
+        return
+
+    has_plaintext = any(c.is_plaintext for c in chains)
+
+    if not quiet:
+        console.print()
+        console.print(Rule("[bold cyan]  redecod — Recursive Encoding Detector  [/bold cyan]", style="cyan"))
+        console.print(f"[dim]Input:[/dim] [italic]{input_text[:80]}{'...' if len(input_text) > 80 else ''}[/italic]")
+        console.print(
+            f"[dim]Chains found:[/dim] [bold]{len(chains)}[/bold]  |  "
+            f"[dim]Resolved to plaintext:[/dim] [bold]"
+            f"{'[green]Yes[/green]' if has_plaintext else '[yellow]No (best candidates shown)[/yellow]'}[/bold]"
+        )
+        console.print()
+
+    for i, chain in enumerate(chains, 1):
+        conf_pct = int(chain.total_confidence * 100)
+        conf_color = "green" if chain.is_plaintext else ("yellow" if conf_pct >= 40 else "red")
+
+        if quiet:
+            label = chain.chain_label or "raw"
+            print(f"[{label}]")
+            print(chain.final_text)
+            print()
+        else:
+            label_text = Text()
+            label_text.append(f"  #{i}  ", style="bold white on dark_blue")
+            label_text.append("  ")
+            label_text.append(chain.chain_label or "(no decoding)", style="bold cyan")
+            label_text.append(f"  [{conf_pct}%]", style=f"dim {conf_color}")
+            if chain.is_plaintext:
+                label_text.append("  ✓ plaintext", style="bold green")
+
+            console.print(Panel(
+                chain.final_text,
+                title=label_text,
+                border_style=conf_color,
+                padding=(1, 2),
+            ))
+
+    if not quiet and not has_plaintext:
+        console.print()
+        console.print(
+            "[dim yellow]⚠  No se resolvió a texto plano. "
+            "Revisa manualmente — puede haber un cifrado personalizado o no soportado.[/dim yellow]"
+        )
+
+    if not quiet:
+        console.print()
+
+
+def render_results_plain(chains: list[DecodingChain], input_text: str) -> str:
+    lines: list[str] = []
+    lines.append("=== redecod — Recursive Encoding Detector ===")
+    lines.append(f"Input: {input_text}")
+    lines.append(f"Chains found: {len(chains)}")
+    lines.append("")
+    for i, chain in enumerate(chains, 1):
+        conf_pct = int(chain.total_confidence * 100)
+        resolved = "YES (plaintext)" if chain.is_plaintext else "NO (best candidate)"
+        lines.append(f"#{i} — {chain.chain_label or '(no decoding)'}")
+        lines.append(f"    Confidence: {conf_pct}%  |  Resolved: {resolved}")
+        lines.append(f"    Result: {chain.final_text}")
+        lines.append("")
+    return "\n".join(lines)
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# CLI
+# ─────────────────────────────────────────────────────────────────────────────
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        prog="redecod",
+        description="Recursive Encoding Detector & Decoder — auto-detects and chains common encodings.",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="""
+Examples:
+  redecod "aGVsbG8="
+  redecod "68656c6c6f"
+  redecod -v "JTYzJTc0JTY2"
+  redecod --max-depth 8 "encoded_text"
+  redecod -q "text"
+  redecod -o results.txt "text"
+  echo "aGVsbG8=" | redecod
+
+Supported encodings:
+  Base64, Base64-URL, Base32, Base32Hex, Base85, Base58, Base62, Base45, Base16
+  Hex, Hex-spaced, Octal, Octal-no-space, Binary, ASCII Decimal
+  URL Encode, URL Encode (+), HTML Entities, XML Entities
+  Quoted-Printable, Unicode Escape, Hex Escape, Punycode
+  ROT13, ROT47, Atbash, Caesar (all 25 shifts)
+  Morse Code, JWT (payload decode), Reverse
+        """,
+    )
+    parser.add_argument(
+        "text",
+        nargs="?",
+        help="Encoded text to analyze. If omitted, reads from stdin.",
+    )
+    parser.add_argument(
+        "-v", "--verbose",
+        action="store_true",
+        help="Show decoding progress in real-time.",
+    )
+    parser.add_argument(
+        "-q", "--quiet",
+        action="store_true",
+        help="Plain text output (no colors/boxes), suitable for piping.",
+    )
+    parser.add_argument(
+        "--max-depth",
+        type=int,
+        default=6,
+        metavar="N",
+        help="Maximum chaining depth (default: 6).",
+    )
+    parser.add_argument(
+        "-o", "--output",
+        metavar="FILE",
+        help="Save results to FILE (plain text).",
+    )
+    parser.add_argument(
+        "--list-encodings",
+        action="store_true",
+        help="List all supported encodings and exit.",
+    )
+    return parser.parse_args()
+
+
+def main() -> None:
+    signal.signal(signal.SIGINT, lambda sig, frame: (
+        console.print("\n[red][!] Abortado por el usuario.[/red]"),
+        sys.exit(0),
+    ))
+
+    args = parse_args()
+
+    if args.list_encodings:
+        table = Table(title="Encodings Soportados", box=box.ROUNDED, border_style="cyan")
+        table.add_column("Nombre", style="bold cyan", no_wrap=True)
+        table.add_column("Prioridad", justify="center", style="dim")
+        for d in DECODERS:
+            table.add_row(d.name, str(d.priority))
+        console.print(table)
+        sys.exit(0)
+
+    if args.text:
+        input_text = args.text
+    elif not sys.stdin.isatty():
+        input_text = sys.stdin.read().strip()
+    else:
+        console.print("[red]Error: proporciona texto a decodificar como argumento o por stdin.[/red]")
+        console.print("[dim]Uso: redecod \"texto_codificado\"[/dim]")
+        sys.exit(1)
+
+    if not input_text:
+        console.print("[red]Error: el texto de entrada está vacío.[/red]")
+        sys.exit(1)
+
+    if args.verbose:
+        console.print(f"[dim]Iniciando decodificación recursiva (max-depth={args.max_depth})...[/dim]")
+
+    chains = recursive_decode(input_text, max_depth=args.max_depth, verbose=args.verbose)
+    render_results(chains, input_text, quiet=args.quiet)
+
+    if args.output:
+        plain = render_results_plain(chains, input_text)
+        with open(args.output, "w", encoding="utf-8") as f:
+            f.write(plain)
+        if not args.quiet:
+            console.print(f"[green]✓ Guardado en:[/green] [bold]{args.output}[/bold]")
+
+
+if __name__ == "__main__":
+    main()
